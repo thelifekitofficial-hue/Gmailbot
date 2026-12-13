@@ -7,6 +7,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
+RUN ls -la /app/
+
 ENV PYTHONUNBUFFERED=1
 
-CMD ["python", "telegram_bot.py"]
+CMD ["python", "bot.py"]
