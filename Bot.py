@@ -137,6 +137,7 @@ def google_login(page, email, password, label):
         try: page.context.add_cookies(json.loads(sf.read_text()))
         except Exception: pass
     
+    # check if already logged in via Maps
     page.goto("https://maps.google.com", wait_until="domcontentloaded")
     time.sleep(2)
     dismiss_google_consent(page)
@@ -149,18 +150,47 @@ def google_login(page, email, password, label):
     dismiss_google_consent(page)
     
     try:
-        page.fill('input[type="email"]', email)
-        page.click('button:has-text("Next")')
-        time.sleep(2)
-        page.fill('input[type="password"]', password)
-        page.click('button:has-text("Next")')
+        # Email step
+        try:
+            page.fill('input[type="email"]', email, timeout=5000)
+        except:
+            page.fill('input[name="identifier"]', email, timeout=5000)
+            
+        try:
+            page.click('#identifierNext', timeout=5000)
+        except:
+            page.click('button:has-text("Next")', timeout=5000)
+            
         time.sleep(4)
+
+        # Password step
+        try:
+            page.fill('input[type="password"]', password, timeout=5000)
+        except:
+            page.fill('input[name="password"]', password, timeout=5000)
+            
+        try:
+            page.click('#passwordNext', timeout=5000)
+        except:
+            page.click('button:has-text("Next")', timeout=5000)
+            
+        time.sleep(5)
+        
+        # Check if challenge
         if "challenge" in page.url or page.locator('input[type="tel"]').count() > 0:
-            return False, "2FA required"
+            return False, "2FA or Phone verification required"
+            
+        # Check if still on accounts.google.com (which means login failed)
+        if "accounts.google.com" in page.url and "myaccount" not in page.url:
+            error_loc = page.locator('div[role="alert"], .dEOOab').first
+            if error_loc.count() > 0:
+                return False, f"Login error: {error_loc.inner_text()}"
+            return False, "Stuck on login page (wrong password or blocked IP)"
+            
         sf.write_text(json.dumps(page.context.cookies()))
         return True, "logged in"
     except Exception as e:
-        return False, str(e)
+        return False, f"Exception: {str(e)}"
 
 def post_review(page, url, text, stars=5):
     try:
