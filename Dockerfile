@@ -11,4 +11,4 @@ RUN ls -la /app/
 
 ENV PYTHONUNBUFFERED=1
 
-CMD ["python", "bot.py"]
+CMD ["python", "Bot.py"]
