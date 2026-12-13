@@ -105,17 +105,28 @@ def send_photo(chat_id, photo_path, caption=""):
 def answer_cb(cb_id, text=""):
     tg("answerCallbackQuery", callback_query_id=cb_id, text=text)
 
-def download_file(file_id, save_path):
-    try:
-        r = requests.get(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getFile?file_id={file_id}").json()
-        file_path = r["result"]["file_path"]
-        res = requests.get(f"https://api.telegram.org/file/bot{TELEGRAM_TOKEN}/{file_path}")
-        with open(save_path, "wb") as f:
-            f.write(res.content)
-        return True
-    except Exception as e:
-        log(f"download fail: {e}")
-        return False
+def parse_cookies(content):
+    cookies = []
+    if content.strip().startswith("["):
+        # JSON format
+        return json.loads(content)
+    elif "# Netscape HTTP Cookie File" in content or "\t" in content:
+        # Netscape txt format
+        for line in content.splitlines():
+            if line.startswith("#") or not line.strip(): continue
+            parts = line.split("\t")
+            if len(parts) >= 7:
+                cookies.append({
+                    "domain": parts[0],
+                    "path": parts[2],
+                    "secure": parts[3].upper() == "TRUE",
+                    "expires": float(parts[4]),
+                    "name": parts[5],
+                    "value": parts[6],
+                    "httpOnly": False,
+                    "sameSite": "Lax"
+                })
+    return cookies
 
 # ---------- state ----------
 USER_STATE = {} 
@@ -141,9 +152,8 @@ def google_login(page, label):
     sf = SESSION_DIR / f"{label}.json"
     if sf.exists():
         try: page.context.add_cookies(json.loads(sf.read_text()))
-        except Exception: pass
+        except Exception as e: log(f"cookie load err: {e}")
     
-    # Directly check Maps instead of login page
     page.goto("https://maps.google.com", wait_until="domcontentloaded")
     time.sleep(3)
     dismiss_google_consent(page)
@@ -319,10 +329,10 @@ def screen_accounts():
 
 def screen_account_detail(label):
     con = db()
-    row = con.execute("SELECT label,email,status,last_used FROM accounts WHERE label=?", (label,)).fetchone()
+    row = con.execute("SELECT label,status,last_used FROM accounts WHERE label=?", (label,)).fetchone()
     con.close()
     if not row: return screen_accounts()
-    l, e, s, lu = row
+    l, s, lu = row
     text = f"*👤 {l}*\nStatus: {s}\nLast used: {lu[:16] if lu else 'never'}"
     toggle = "⏸ Pause" if s == "active" else "▶️ Resume"
     kb = [
@@ -341,38 +351,43 @@ def handle_message(chat_id, msg):
         if mode == "add_acc_label":
             label = text.strip().lower()
             USER_STATE[chat_id].update({"mode": "add_acc_cookie", "label": label})
-            send(chat_id, f"Label set to `{label}`.\n\nSend the `cookies.json` file (Export from Cookie-Editor extension).")
+            send(chat_id, f"Label set to `{label}`.\n\nSend the `cookies.txt` or `cookies.json` file, OR paste the raw text.")
         
         elif mode == "add_acc_cookie":
-            if not doc:
-                if text.strip().startswith("["): # If user pasted JSON text
-                    try:
-                        cookies = json.loads(text)
-                        label = USER_STATE[chat_id]["label"]
-                        sf = SESSION_DIR / f"{label}.json"
-                        sf.write_text(json.dumps(cookies))
-                        con = db()
-                        con.execute("INSERT OR REPLACE INTO accounts (label, email, password, status) VALUES (?,?,?,?)", (label, "cookie_auth", "", "active"))
-                        con.commit(); con.close()
-                        del USER_STATE[chat_id]
-                        send(chat_id, f"✅ Cookies saved for `{label}`!")
-                        return
-                    except:
-                        send(chat_id, "❌ Invalid JSON format. Please send a valid cookies.json file.")
-                        return
-                send(chat_id, "❌ Please send the `.json` file exported from Cookie-Editor.")
-                return
-                
             label = USER_STATE[chat_id]["label"]
             sf = SESSION_DIR / f"{label}.json"
-            if download_file(doc["file_id"], sf):
+            
+            content = None
+            if doc:
+                try:
+                    r = requests.get(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getFile?file_id={doc['file_id']}").json()
+                    file_path = r["result"]["file_path"]
+                    res = requests.get(f"https://api.telegram.org/file/bot{TELEGRAM_TOKEN}/{file_path}")
+                    content = res.text
+                except Exception as e:
+                    send(chat_id, f"❌ File download failed: {e}")
+                    return
+            elif text:
+                content = text
+                
+            if not content:
+                send(chat_id, "❌ Please send the file or paste the text.")
+                return
+
+            try:
+                cookies = parse_cookies(content)
+                if not cookies:
+                    send(chat_id, "❌ No valid cookies found. Format unrecognized.")
+                    return
+                
+                sf.write_text(json.dumps(cookies))
                 con = db()
                 con.execute("INSERT OR REPLACE INTO accounts (label, email, password, status) VALUES (?,?,?,?)", (label, "cookie_auth", "", "active"))
                 con.commit(); con.close()
                 del USER_STATE[chat_id]
-                send(chat_id, f"✅ Cookies saved for `{label}`!")
-            else:
-                send(chat_id, "❌ Failed to download file.")
+                send(chat_id, f"✅ Cookies saved for `{label}`! Test kar le link bhej ke.")
+            except Exception as e:
+                send(chat_id, f"❌ Failed to parse cookies: {e}")
         return
 
     if chat_id in USER_STATE and USER_STATE[chat_id]["mode"] == "await_custom":
