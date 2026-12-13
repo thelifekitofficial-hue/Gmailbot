@@ -7,8 +7,8 @@ from playwright.sync_api import sync_playwright
 from rich.console import Console
 
 # ============================================================
-TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "YOUR_BOT_TOKEN_HERE")
-AUTHORIZED_USERS = [int(x) for x in os.environ.get("AUTHORIZED_USERS", "0").split(",") if x.strip()]
+TELEGRAM_TOKEN = "9199776847:AAGtK_XgIkL6jL8aCFKgrnuqOFisXkXmaTM"
+AUTHORIZED_USERS = [7966027018, 8917110967]
 DB = "data/bot.db"
 SESSION_DIR = Path("sessions")
 SESSION_DIR.mkdir(exist_ok=True)
@@ -103,7 +103,7 @@ def answer_cb(cb_id, text=""):
     tg("answerCallbackQuery", callback_query_id=cb_id, text=text)
 
 # ---------- state ----------
-USER_STATE = {} # chat_id -> {"mode": "await_custom", "link": "..."}
+USER_STATE = {} 
 
 # ---------- Playwright ----------
 def google_login(page, email, password, label):
@@ -134,7 +134,6 @@ def post_review(page, url, text, stars=5):
         page.goto(url, wait_until="domcontentloaded", timeout=30000)
         time.sleep(3)
         opened = False
-        # 1. Direct star click
         for i in range(stars, 0, -1):
             try:
                 star_sel = f'button[aria-label*="{i} star" i], div[role="radio"][aria-label*="{i} star" i]'
@@ -146,7 +145,6 @@ def post_review(page, url, text, stars=5):
                     break
             except Exception: pass
         
-        # 2. Review button fallback
         if not opened:
             candidates = [
                 'button:has-text("Write a review")',
@@ -168,7 +166,6 @@ def post_review(page, url, text, stars=5):
         if not opened: return False, "review btn not found"
         time.sleep(2)
 
-        # 3. Fill text
         filled = False
         for sel in ['textarea[aria-label*="review" i]', 'textarea', 'div[contenteditable="true"]']:
             try:
@@ -183,13 +180,12 @@ def post_review(page, url, text, stars=5):
         if not filled: return False, "textbox not found"
         time.sleep(1)
 
-        # 4. Post
         for sel in ['button:has-text("Post")', 'button:has-text("Submit")', 'button:has-text("पोस्ट")', 'button[aria-label*="Post" i]']:
             try:
                 loc = page.locator(sel).first
                 if loc.count() > 0:
                     loc.click(timeout=4000)
-                    time.sleep(4) # wait for post to finish
+                    time.sleep(4)
                     return True, "ok"
             except Exception: continue
             
@@ -244,7 +240,6 @@ def _do_review(chat_id, link, category, custom_text):
 
             ok_post, post_msg = post_review(page, link, text, stars=5)
             
-            # update last_used so it rotates next time
             con = db()
             now = datetime.utcnow().isoformat()
             con.execute("UPDATE accounts SET last_used=? WHERE label=?", (now, label))
@@ -315,7 +310,6 @@ def screen_account_detail(label):
 
 # ---------- Handlers ----------
 def handle_message(chat_id, text):
-    # add account flow
     if chat_id in USER_STATE and USER_STATE[chat_id]["mode"].startswith("add_acc"):
         mode = USER_STATE[chat_id]["mode"]
         if mode == "add_acc_email":
@@ -334,14 +328,12 @@ def handle_message(chat_id, text):
             send(chat_id, f"✅ Account `{label}` saved!")
         return
 
-    # custom review flow
     if chat_id in USER_STATE and USER_STATE[chat_id]["mode"] == "await_custom":
         link = USER_STATE[chat_id]["link"]
         del USER_STATE[chat_id]
         do_review_async(chat_id, link, "custom", custom_text=text.strip())
         return
 
-    # link detection
     if text.startswith("http"):
         USER_STATE[chat_id] = {"mode": "await_category", "link": text}
         kb = [
@@ -354,7 +346,6 @@ def handle_message(chat_id, text):
         send(chat_id, f"🔗 Link received.\nSelect review category:", kb)
         return
 
-    # default
     t, k = screen_menu()
     send(chat_id, t, k)
 
