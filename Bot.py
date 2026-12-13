@@ -106,6 +106,9 @@ def send_photo(chat_id, photo_path, caption=""):
 def answer_cb(cb_id, text=""):
     tg("answerCallbackQuery", callback_query_id=cb_id, text=text)
 
+# ---------- state ----------
+USER_STATE = {} 
+
 # ---------- Playwright Helpers ----------
 def dismiss_google_consent(page):
     selectors = [
@@ -134,7 +137,6 @@ def google_login(page, email, password, label):
         try: page.context.add_cookies(json.loads(sf.read_text()))
         except Exception: pass
     
-    # Visit Google Maps first to trigger any consent before login
     page.goto("https://maps.google.com", wait_until="domcontentloaded")
     time.sleep(2)
     dismiss_google_consent(page)
@@ -261,7 +263,6 @@ def _do_review(chat_id, link, category, custom_text):
     
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"])
-        # FORCE ENGLISH LOCALE
         ctx = browser.new_context(viewport={"width": 1280, "height": 800}, locale="en-US")
         page = ctx.new_page()
         
