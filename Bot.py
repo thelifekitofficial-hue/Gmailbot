@@ -7,8 +7,8 @@ from playwright.sync_api import sync_playwright
 from rich.console import Console
 
 # ============================================================
-TELEGRAM_TOKEN = "YOUR_BOT_TOKEN_HERE"
-AUTHORIZED_USERS = [123456789]              # your telegram user id
+TELEGRAM_TOKEN = "9199776847:AAGtK_XgIkL6jL8aCFKgrnuqOFisXkXmaTM"
+AUTHORIZED_USERS = [7966027018]              # your telegram user id
 DB = "data/bot.db"
 SESSION_DIR = Path("sessions")
 SESSION_DIR.mkdir(exist_ok=True)
