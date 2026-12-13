@@ -106,19 +106,46 @@ def send_photo(chat_id, photo_path, caption=""):
 def answer_cb(cb_id, text=""):
     tg("answerCallbackQuery", callback_query_id=cb_id, text=text)
 
-# ---------- state ----------
-USER_STATE = {} 
+# ---------- Playwright Helpers ----------
+def dismiss_google_consent(page):
+    selectors = [
+        'button:has-text("Accept all")',
+        'button:has-text("I agree")',
+        'button:has-text("Accept")',
+        'button:has-text("Alles accepteren")',
+        'div[role="button"]:has-text("Accept all")',
+        'form[action*="consent"] button'
+    ]
+    for sel in selectors:
+        try:
+            for frame in [page] + page.frames:
+                loc = frame.locator(sel).first
+                if loc.count() > 0:
+                    loc.click(timeout=2000)
+                    time.sleep(2)
+                    return True
+        except Exception:
+            continue
+    return False
 
-# ---------- Playwright ----------
 def google_login(page, email, password, label):
     sf = SESSION_DIR / f"{label}.json"
     if sf.exists():
         try: page.context.add_cookies(json.loads(sf.read_text()))
         except Exception: pass
-    page.goto("https://accounts.google.com/", wait_until="domcontentloaded")
+    
+    # Visit Google Maps first to trigger any consent before login
+    page.goto("https://maps.google.com", wait_until="domcontentloaded")
     time.sleep(2)
+    dismiss_google_consent(page)
+    
     if page.locator('a[aria-label*="Google Account"]').count() > 0:
         return True, "session cached"
+        
+    page.goto("https://accounts.google.com/", wait_until="domcontentloaded")
+    time.sleep(2)
+    dismiss_google_consent(page)
+    
     try:
         page.fill('input[type="email"]', email)
         page.click('button:has-text("Next")')
@@ -136,7 +163,10 @@ def google_login(page, email, password, label):
 def post_review(page, url, text, stars=5):
     try:
         page.goto(url, wait_until="domcontentloaded", timeout=30000)
-        time.sleep(3)
+        time.sleep(2)
+        dismiss_google_consent(page)
+        time.sleep(2)
+        
         opened = False
         for i in range(stars, 0, -1):
             try:
@@ -231,7 +261,8 @@ def _do_review(chat_id, link, category, custom_text):
     
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"])
-        ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+        # FORCE ENGLISH LOCALE
+        ctx = browser.new_context(viewport={"width": 1280, "height": 800}, locale="en-US")
         page = ctx.new_page()
         
         try:
@@ -240,6 +271,8 @@ def _do_review(chat_id, link, category, custom_text):
                 send(chat_id, f"❌ Login failed for `{label}`: {login_msg}")
                 con = db(); con.execute("UPDATE accounts SET status='paused' WHERE label=?", (label,)); con.commit(); con.close()
                 if mid: edit(chat_id, mid, f"❌ Login failed for `{label}`. Account paused.")
+                page.screenshot(path=screenshot_path)
+                send_photo(chat_id, screenshot_path, caption=f"📸 Login failed screenshot for `{label}`")
                 return
 
             ok_post, post_msg = post_review(page, link, text, stars=5)
