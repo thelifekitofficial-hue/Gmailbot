@@ -1,7 +1,7 @@
 """gmaps review bot — link -> category -> 5star + screenshot. account rotates each time."""
 import json, sqlite3, time, random, os, sys, re, threading, traceback
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
 import requests
 from playwright.sync_api import sync_playwright
 from rich.console import Console
@@ -241,7 +241,7 @@ def _do_review(chat_id, link, category, custom_text):
             ok_post, post_msg = post_review(page, link, text, stars=5)
             
             con = db()
-            now = datetime.utcnow().isoformat()
+            now = datetime.now(timezone.utc).isoformat()
             con.execute("UPDATE accounts SET last_used=? WHERE label=?", (now, label))
             con.commit(); con.close()
             
