@@ -84,8 +84,7 @@ def send(chat_id, text, keyboard=None, parse_mode="Markdown"):
         if keyboard and i == 0:
             params["reply_markup"] = {"inline_keyboard": keyboard}
         r = tg("sendMessage", **params)
-        if i == 0:
-            res = r
+        if i == 0: res = r
     return res
 
 def edit(chat_id, message_id, text, keyboard=None, parse_mode="Markdown"):
@@ -106,18 +105,26 @@ def send_photo(chat_id, photo_path, caption=""):
 def answer_cb(cb_id, text=""):
     tg("answerCallbackQuery", callback_query_id=cb_id, text=text)
 
+def download_file(file_id, save_path):
+    try:
+        r = requests.get(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getFile?file_id={file_id}").json()
+        file_path = r["result"]["file_path"]
+        res = requests.get(f"https://api.telegram.org/file/bot{TELEGRAM_TOKEN}/{file_path}")
+        with open(save_path, "wb") as f:
+            f.write(res.content)
+        return True
+    except Exception as e:
+        log(f"download fail: {e}")
+        return False
+
 # ---------- state ----------
 USER_STATE = {} 
 
 # ---------- Playwright Helpers ----------
 def dismiss_google_consent(page):
     selectors = [
-        'button:has-text("Accept all")',
-        'button:has-text("I agree")',
-        'button:has-text("Accept")',
-        'button:has-text("Alles accepteren")',
-        'div[role="button"]:has-text("Accept all")',
-        'form[action*="consent"] button'
+        'button:has-text("Accept all")', 'button:has-text("I agree")', 'button:has-text("Accept")',
+        'button:has-text("Alles accepteren")', 'div[role="button"]:has-text("Accept all")'
     ]
     for sel in selectors:
         try:
@@ -127,69 +134,24 @@ def dismiss_google_consent(page):
                     loc.click(timeout=2000)
                     time.sleep(2)
                     return True
-        except Exception:
-            continue
+        except Exception: continue
     return False
 
-def google_login(page, email, password, label):
+def google_login(page, label):
     sf = SESSION_DIR / f"{label}.json"
     if sf.exists():
         try: page.context.add_cookies(json.loads(sf.read_text()))
         except Exception: pass
     
+    # Directly check Maps instead of login page
     page.goto("https://maps.google.com", wait_until="domcontentloaded")
-    time.sleep(2)
+    time.sleep(3)
     dismiss_google_consent(page)
     
     if page.locator('a[aria-label*="Google Account"]').count() > 0:
-        return True, "session cached"
+        return True, "session ok"
         
-    page.goto("https://accounts.google.com/", wait_until="domcontentloaded")
-    time.sleep(2)
-    dismiss_google_consent(page)
-    
-    try:
-        # Email step
-        try:
-            page.fill('input[type="email"]', email, timeout=5000)
-        except:
-            page.fill('input[name="identifier"]', email, timeout=5000)
-            
-        try:
-            page.click('#identifierNext', timeout=5000)
-        except:
-            page.click('button:has-text("Next")', timeout=5000)
-            
-        time.sleep(4)
-
-        # Password step
-        try:
-            page.fill('input[type="password"]', password, timeout=5000)
-        except:
-            page.fill('input[name="password"]', password, timeout=5000)
-            
-        try:
-            page.click('#passwordNext', timeout=5000)
-        except:
-            page.click('button:has-text("Next")', timeout=5000)
-            
-        time.sleep(5)
-        
-        # Check if challenge
-        if "challenge" in page.url or page.locator('input[type="tel"]').count() > 0:
-            return False, "2FA or Phone verification required"
-            
-        # Check if still on accounts.google.com
-        if "accounts.google.com" in page.url and "myaccount" not in page.url:
-            error_loc = page.locator('div[role="alert"], .dEOOab').first
-            if error_loc.count() > 0:
-                return False, f"Login error: {error_loc.inner_text()}"
-            return False, "Stuck on login page (wrong password or blocked IP)"
-            
-        sf.write_text(json.dumps(page.context.cookies()))
-        return True, "logged in"
-    except Exception as e:
-        return False, f"Exception: {str(e)}"
+    return False, "Cookies expired or invalid. Please re-export."
 
 def post_review(page, url, text, stars=5):
     try:
@@ -212,12 +174,9 @@ def post_review(page, url, text, stars=5):
         
         if not opened:
             candidates = [
-                'button:has-text("Write a review")',
-                'button:has-text("Rate and review")',
-                'button:has-text("रिव्यू लिखें")',
-                'button:has-text("Review")',
-                'button[aria-label*="review" i]',
-                'div[role="button"][aria-label*="review" i]'
+                'button:has-text("Write a review")', 'button:has-text("Rate and review")',
+                'button:has-text("रिव्यू लिखें")', 'button:has-text("Review")',
+                'button[aria-label*="review" i]', 'div[role="button"][aria-label*="review" i]'
             ]
             for sel in candidates:
                 try:
@@ -261,11 +220,7 @@ def post_review(page, url, text, stars=5):
 # ---------- Account Rotation ----------
 def get_next_account():
     con = db()
-    acc = con.execute("""
-        SELECT label, email, password FROM accounts 
-        WHERE status='active' 
-        ORDER BY last_used ASC NULLS FIRST LIMIT 1
-    """).fetchone()
+    acc = con.execute("SELECT label FROM accounts WHERE status='active' ORDER BY last_used ASC NULLS FIRST LIMIT 1").fetchone()
     con.close()
     return acc
 
@@ -278,12 +233,10 @@ def _do_review(chat_id, link, category, custom_text):
     if not acc:
         send(chat_id, "❌ No active Gmail accounts available. Please add one first via /start menu.")
         return
-    label, email, password = acc
+    label = acc[0]
     
-    if category == "custom":
-        text = custom_text
-    else:
-        text = random.choice(REVIEWS.get(category, REVIEWS["restaurant"]))
+    if category == "custom": text = custom_text
+    else: text = random.choice(REVIEWS.get(category, REVIEWS["restaurant"]))
 
     msg = send(chat_id, f"⏳ Processing on account `{label}`...\n⭐ 5 Stars\nCategory: {category.title()}")
     mid = msg.get("result", {}).get("message_id") if msg else None
@@ -291,33 +244,20 @@ def _do_review(chat_id, link, category, custom_text):
     screenshot_path = f"data/shot_{chat_id}_{int(time.time())}.png"
     
     with sync_playwright() as p:
-        # Use Real Google Chrome + bypass automation flags
         browser = p.chromium.launch(
-            channel="chrome",
-            headless=True,
-            ignore_default_args=["--enable-automation"],
-            args=[
-                "--no-sandbox", 
-                "--disable-dev-shm-usage", 
-                "--disable-blink-features=AutomationControlled",
-                "--disable-infobars"
-            ]
+            channel="chrome", headless=True, ignore_default_args=["--enable-automation"],
+            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"]
         )
-        ctx = browser.new_context(
-            viewport={"width": 1280, "height": 800}, 
-            locale="en-US"
-        )
-        # Hide navigator.webdriver
+        ctx = browser.new_context(viewport={"width": 1280, "height": 800}, locale="en-US")
         ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
-        
         page = ctx.new_page()
         
         try:
-            ok_login, login_msg = google_login(page, email, password, label)
+            ok_login, login_msg = google_login(page, label)
             if not ok_login:
                 send(chat_id, f"❌ Login failed for `{label}`: {login_msg}")
                 con = db(); con.execute("UPDATE accounts SET status='paused' WHERE label=?", (label,)); con.commit(); con.close()
-                if mid: edit(chat_id, mid, f"❌ Login failed for `{label}`. Account paused.")
+                if mid: edit(chat_id, mid, f"❌ Session expired for `{label}`. Account paused.")
                 page.screenshot(path=screenshot_path)
                 send_photo(chat_id, screenshot_path, caption=f"📸 Login failed screenshot for `{label}`")
                 return
@@ -350,8 +290,7 @@ def _do_review(chat_id, link, category, custom_text):
 # ---------- Screens ----------
 def kb_menu():
     return [
-        [{"text": "➕ Add Gmail", "callback_data": "acc:add"},
-         {"text": "👤 Manage Accounts", "callback_data": "acc:list"}],
+        [{"text": "➕ Add Gmail", "callback_data": "acc:add"}, {"text": "👤 Manage Accounts", "callback_data": "acc:list"}],
         [{"text": "ℹ️ Help", "callback_data": "nav:help"}],
     ]
 
@@ -384,7 +323,7 @@ def screen_account_detail(label):
     con.close()
     if not row: return screen_accounts()
     l, e, s, lu = row
-    text = f"*👤 {l}*\nEmail: `{e}`\nStatus: {s}\nLast used: {lu[:16] if lu else 'never'}"
+    text = f"*👤 {l}*\nStatus: {s}\nLast used: {lu[:16] if lu else 'never'}"
     toggle = "⏸ Pause" if s == "active" else "▶️ Resume"
     kb = [
         [{"text": toggle, "callback_data": f"acc:toggle:{l}"}, {"text": "🗑 Delete", "callback_data": f"acc:del:{l}"}],
@@ -393,23 +332,47 @@ def screen_account_detail(label):
     return text, kb
 
 # ---------- Handlers ----------
-def handle_message(chat_id, text):
+def handle_message(chat_id, msg):
+    text = msg.get("text", "")
+    doc = msg.get("document")
+    
     if chat_id in USER_STATE and USER_STATE[chat_id]["mode"].startswith("add_acc"):
         mode = USER_STATE[chat_id]["mode"]
-        if mode == "add_acc_email":
-            email = text.strip()
-            label = re.sub(r"[^a-z0-9_]", "", email.split("@")[0].lower())[:20] or "acc"
-            USER_STATE[chat_id].update({"mode": "add_acc_pass", "email": email, "label": label})
-            send(chat_id, f"✔ Email: `{email}`\nLabel: `{label}`\n\nSend the password:")
-        elif mode == "add_acc_pass":
-            pwd = text.strip()
-            email = USER_STATE[chat_id]["email"]
+        if mode == "add_acc_label":
+            label = text.strip().lower()
+            USER_STATE[chat_id].update({"mode": "add_acc_cookie", "label": label})
+            send(chat_id, f"Label set to `{label}`.\n\nSend the `cookies.json` file (Export from Cookie-Editor extension).")
+        
+        elif mode == "add_acc_cookie":
+            if not doc:
+                if text.strip().startswith("["): # If user pasted JSON text
+                    try:
+                        cookies = json.loads(text)
+                        label = USER_STATE[chat_id]["label"]
+                        sf = SESSION_DIR / f"{label}.json"
+                        sf.write_text(json.dumps(cookies))
+                        con = db()
+                        con.execute("INSERT OR REPLACE INTO accounts (label, email, password, status) VALUES (?,?,?,?)", (label, "cookie_auth", "", "active"))
+                        con.commit(); con.close()
+                        del USER_STATE[chat_id]
+                        send(chat_id, f"✅ Cookies saved for `{label}`!")
+                        return
+                    except:
+                        send(chat_id, "❌ Invalid JSON format. Please send a valid cookies.json file.")
+                        return
+                send(chat_id, "❌ Please send the `.json` file exported from Cookie-Editor.")
+                return
+                
             label = USER_STATE[chat_id]["label"]
-            con = db()
-            con.execute("INSERT OR REPLACE INTO accounts (label, email, password) VALUES (?,?,?)", (label, email, pwd))
-            con.commit(); con.close()
-            del USER_STATE[chat_id]
-            send(chat_id, f"✅ Account `{label}` saved!")
+            sf = SESSION_DIR / f"{label}.json"
+            if download_file(doc["file_id"], sf):
+                con = db()
+                con.execute("INSERT OR REPLACE INTO accounts (label, email, password, status) VALUES (?,?,?,?)", (label, "cookie_auth", "", "active"))
+                con.commit(); con.close()
+                del USER_STATE[chat_id]
+                send(chat_id, f"✅ Cookies saved for `{label}`!")
+            else:
+                send(chat_id, "❌ Failed to download file.")
         return
 
     if chat_id in USER_STATE and USER_STATE[chat_id]["mode"] == "await_custom":
@@ -421,10 +384,8 @@ def handle_message(chat_id, text):
     if text.startswith("http"):
         USER_STATE[chat_id] = {"mode": "await_category", "link": text}
         kb = [
-            [{"text": "🏨 Hotel", "callback_data": "cat:hotel"},
-             {"text": "☕ Cafe", "callback_data": "cat:cafe"}],
-            [{"text": "🛍 Shop", "callback_data": "cat:shop"},
-             {"text": "🍽 Restaurant", "callback_data": "cat:restaurant"}],
+            [{"text": "🏨 Hotel", "callback_data": "cat:hotel"}, {"text": "☕ Cafe", "callback_data": "cat:cafe"}],
+            [{"text": "🛍 Shop", "callback_data": "cat:shop"}, {"text": "🍽 Restaurant", "callback_data": "cat:restaurant"}],
             [{"text": "✍️ Custom Review", "callback_data": "cat:custom"}]
         ]
         send(chat_id, f"🔗 Link received.\nSelect review category:", kb)
@@ -436,18 +397,13 @@ def handle_message(chat_id, text):
 def handle_callback(chat_id, mid, data, cb_id):
     answer_cb(cb_id)
     
-    if data == "nav:menu":
-        t, k = screen_menu(); edit(chat_id, mid, t, k)
-    elif data == "nav:help":
-        t, k = screen_help(); edit(chat_id, mid, t, k)
-    
-    elif data == "acc:list":
-        t, k = screen_accounts(); edit(chat_id, mid, t, k)
+    if data == "nav:menu": t, k = screen_menu(); edit(chat_id, mid, t, k)
+    elif data == "nav:help": t, k = screen_help(); edit(chat_id, mid, t, k)
+    elif data == "acc:list": t, k = screen_accounts(); edit(chat_id, mid, t, k)
     elif data == "acc:add":
-        USER_STATE[chat_id] = {"mode": "add_acc_email"}
-        edit(chat_id, mid, "*➕ Add Account*\n\nStep 1/2: Send Gmail address:", [[{"text": "✖ Cancel", "callback_data": "nav:menu"}]])
-    elif data.startswith("acc:view:"):
-        t, k = screen_account_detail(data.split(":")[2]); edit(chat_id, mid, t, k)
+        USER_STATE[chat_id] = {"mode": "add_acc_label"}
+        edit(chat_id, mid, "*➕ Add Account*\n\nSend a label for this account (e.g., `gmail1`):", [[{"text": "✖ Cancel", "callback_data": "nav:menu"}]])
+    elif data.startswith("acc:view:"): t, k = screen_account_detail(data.split(":")[2]); edit(chat_id, mid, t, k)
     elif data.startswith("acc:toggle:"):
         label = data.split(":")[2]
         con = db()
@@ -462,13 +418,11 @@ def handle_callback(chat_id, mid, data, cb_id):
         label = data.split(":")[2]
         con = db(); con.execute("DELETE FROM accounts WHERE label=?", (label,)); con.commit(); con.close()
         t, k = screen_accounts(); edit(chat_id, mid, t, k)
-        
     elif data.startswith("cat:"):
         cat = data.split(":")[1]
         if chat_id not in USER_STATE or "link" not in USER_STATE[chat_id]:
             edit(chat_id, mid, "❌ Link expired or not found. Please send the link again.", [[{"text": "◀️ Back", "callback_data": "nav:menu"}]])
             return
-        
         link = USER_STATE[chat_id]["link"]
         del USER_STATE[chat_id]
         
@@ -505,7 +459,7 @@ def main():
                     msg = upd["message"]
                     chat_id = msg["chat"]["id"]
                     if msg.get("from", {}).get("id") not in AUTHORIZED_USERS: continue
-                    handle_message(chat_id, msg.get("text", ""))
+                    handle_message(chat_id, msg)
         except KeyboardInterrupt:
             break
         except Exception as e:
