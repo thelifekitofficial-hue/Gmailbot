@@ -137,7 +137,6 @@ def google_login(page, email, password, label):
         try: page.context.add_cookies(json.loads(sf.read_text()))
         except Exception: pass
     
-    # check if already logged in via Maps
     page.goto("https://maps.google.com", wait_until="domcontentloaded")
     time.sleep(2)
     dismiss_google_consent(page)
@@ -180,7 +179,7 @@ def google_login(page, email, password, label):
         if "challenge" in page.url or page.locator('input[type="tel"]').count() > 0:
             return False, "2FA or Phone verification required"
             
-        # Check if still on accounts.google.com (which means login failed)
+        # Check if still on accounts.google.com
         if "accounts.google.com" in page.url and "myaccount" not in page.url:
             error_loc = page.locator('div[role="alert"], .dEOOab').first
             if error_loc.count() > 0:
@@ -292,8 +291,20 @@ def _do_review(chat_id, link, category, custom_text):
     screenshot_path = f"data/shot_{chat_id}_{int(time.time())}.png"
     
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"])
-        ctx = browser.new_context(viewport={"width": 1280, "height": 800}, locale="en-US")
+        browser = p.chromium.launch(headless=True, args=[
+            "--no-sandbox", 
+            "--disable-dev-shm-usage", 
+            "--disable-blink-features=AutomationControlled",
+            "--disable-infobars"
+        ])
+        ctx = browser.new_context(
+            viewport={"width": 1280, "height": 800}, 
+            locale="en-US",
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        )
+        # Hide webdriver
+        ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
+        
         page = ctx.new_page()
         
         try:
