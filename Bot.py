@@ -78,11 +78,15 @@ def tg(method, **params):
         return {}
 
 def send(chat_id, text, keyboard=None, parse_mode="Markdown"):
+    res = None
     for i in range(0, len(text), 4000):
         params = {"chat_id": chat_id, "text": text[i:i+4000], "parse_mode": parse_mode}
         if keyboard and i == 0:
             params["reply_markup"] = {"inline_keyboard": keyboard}
-        tg("sendMessage", **params)
+        r = tg("sendMessage", **params)
+        if i == 0:
+            res = r
+    return res
 
 def edit(chat_id, message_id, text, keyboard=None, parse_mode="Markdown"):
     params = {"chat_id": chat_id, "message_id": message_id, "text": text, "parse_mode": parse_mode}
@@ -221,7 +225,7 @@ def _do_review(chat_id, link, category, custom_text):
         text = random.choice(REVIEWS.get(category, REVIEWS["restaurant"]))
 
     msg = send(chat_id, f"⏳ Processing on account `{label}`...\n⭐ 5 Stars\nCategory: {category.title()}")
-    mid = msg.get("result", {}).get("message_id")
+    mid = msg.get("result", {}).get("message_id") if msg else None
     
     screenshot_path = f"data/shot_{chat_id}_{int(time.time())}.png"
     
