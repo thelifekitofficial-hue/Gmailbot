@@ -1,4 +1,4 @@
-"""gmaps review bot — cookie-based, live progress, modal wait fix."""
+"""gmaps review bot — cookie-based, live progress, modal + tooltip fix."""
 import json, sqlite3, time, random, os, sys, re, threading, traceback
 from pathlib import Path
 from datetime import datetime, timezone
@@ -224,7 +224,7 @@ def post_review(page, url, text, stars=5):
         dismiss_google_consent(page)
         time.sleep(2)
 
-        # 1. Try clicking star directly or Write a review button
+        # 1. Open review modal
         opened = False
         candidates = [
             'button:has-text("Write a review")',
@@ -247,25 +247,35 @@ def post_review(page, url, text, stars=5):
         if not opened:
             return False, "review btn not found"
 
-        # Wait for dialog/modal to render & textarea to appear (up to 15s)
-        log("Waiting for review textbox to become visible...")
-        time.sleep(2)
-        
+        time.sleep(3)
+
+        # 2. Dismiss any tooltip ("How your posts appear") that covers modal
+        try:
+            page.keyboard.press("Escape")
+            time.sleep(1)
+            page.mouse.click(15, 15)
+            time.sleep(1)
+        except Exception:
+            pass
+
+        # 3. Fill textarea ("Share details" placeholder or jsname)
         filled = False
         textbox_selectors = [
-            'textarea[jsname="YPqjbf"]',
-            'textarea[aria-label*="review" i]',
+            'textarea[placeholder*="Share details" i]',
+            'textarea[aria-label*="Share details" i]',
             'textarea[placeholder*="review" i]',
+            'textarea[aria-label*="review" i]',
+            'textarea[jsname="YPqjbf"]',
             'textarea',
             'div[contenteditable="true"]'
         ]
-        
         deadline = time.time() + 15
         while time.time() < deadline:
             for sel in textbox_selectors:
                 try:
                     loc = page.locator(sel).first
                     if loc.count() > 0 and loc.is_visible():
+                        loc.scroll_into_view_if_needed(timeout=2000)
                         loc.click(timeout=3000)
                         loc.fill(text)
                         filled = True
@@ -280,40 +290,69 @@ def post_review(page, url, text, stars=5):
         if not filled:
             return False, "textbox not found"
 
-        # Ensure 5 stars are selected inside modal if star buttons exist
-        for i in range(stars, 0, -1):
+        time.sleep(1)
+
+        # 4. Select 5 stars inside modal (radio buttons / star icons)
+        star_selected = False
+        star_candidates = [
+            f'div[role="radio"][aria-label*="{stars}" i]',
+            f'button[aria-label*="{stars} star" i]',
+            f'div[aria-label*="{stars} star" i]',
+            f'span[aria-label*="{stars} star" i]',
+            f'div[data-rating="{stars}"]',
+            f'button[data-rating="{stars}"]'
+        ]
+        for sel in star_candidates:
             try:
-                star_sel = f'button[aria-label*="{i} star" i], div[role="radio"][aria-label*="{i} star" i]'
-                loc = page.locator(star_sel).first
+                loc = page.locator(sel).first
                 if loc.count() > 0 and loc.is_visible():
-                    loc.click(timeout=2000)
-                    log(f"Selected {i} stars")
+                    loc.click(timeout=3000)
+                    star_selected = True
+                    log(f"Selected {stars} stars via: {sel}")
                     break
+            except Exception:
+                continue
+
+        # Fallback: click 5th star in rating row if no aria-label
+        if not star_selected:
+            try:
+                star_icons = page.locator('div[role="dialog"] svg[aria-hidden="true"]')
+                if star_icons.count() >= 5:
+                    star_icons.nth(4).click(timeout=3000)
+                    star_selected = True
+                    log("Selected 5 stars via svg fallback")
             except Exception:
                 pass
 
         time.sleep(1)
 
-        # Click Post / Submit
+        # 5. Click Post/Submit (wait until enabled)
         post_candidates = [
             'button:has-text("Post")',
             'button:has-text("Submit")',
             'button[aria-label*="Post" i]',
-            'button[jsname="x8hlje"]',
-            'div[role="button"]:has-text("Post")'
+            'button[jsname="x8hlje"]'
         ]
         for sel in post_candidates:
             try:
                 loc = page.locator(sel).first
-                if loc.count() > 0 and loc.is_visible():
-                    loc.click(timeout=4000)
-                    log(f"Clicked post button via: {sel}")
-                    time.sleep(4)
-                    return True, "ok"
+                if loc.count() > 0:
+                    # wait up to 10s for button to be enabled
+                    for _ in range(10):
+                        try:
+                            if loc.is_visible() and loc.is_enabled():
+                                loc.click(timeout=4000)
+                                log(f"Clicked post button via: {sel}")
+                                time.sleep(4)
+                                return True, "ok"
+                        except Exception:
+                            pass
+                        time.sleep(1)
             except Exception:
                 continue
 
-        return False, "post btn not found"
+        return False, "post btn not found or disabled"
+
     except Exception as e:
         return False, f"exc: {e}"
 
