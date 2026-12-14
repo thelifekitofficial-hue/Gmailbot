@@ -1,4 +1,4 @@
-"""gmaps review bot — final: dialog propagation guard, safe header click, iframe aware."""
+"""gmaps review bot — frame-aware, no role=dialog dependency, robust star & post."""
 import json, sqlite3, time, random, os, sys, re, threading, traceback
 from pathlib import Path
 from datetime import datetime, timezone
@@ -227,19 +227,29 @@ def find_first_visible(page, selectors):
                     el = locs.nth(i)
                     try:
                         if el.is_visible():
-                            return el, sel, frame
+                            return el, sel
                     except Exception:
                         continue
             except Exception:
                 continue
-    return None, None, None
+    return None, None
 
-def find_dialog_frame(page):
+def find_modal_frame(page):
+    """Find frame that contains review modal (textarea or Post button)."""
     for frame in page.frames:
         try:
             ok = frame.evaluate("""() => {
-                const ds = Array.from(document.querySelectorAll('div[role="dialog"]'));
-                return ds.some(d => (d.innerText||'').includes('Post') || d.querySelector('textarea, [contenteditable]'));
+                const hasTextarea = document.querySelector('textarea, [contenteditable="plaintext-only"], [contenteditable="true"], [role="textbox"]');
+                if (hasTextarea) {
+                    const r = hasTextarea.getBoundingClientRect();
+                    if (r.width > 50 && r.height > 20) return true;
+                }
+                const btns = Array.from(document.querySelectorAll('button'));
+                for (const b of btns) {
+                    const txt = (b.innerText || '').trim().toLowerCase();
+                    if ((txt === 'post' || txt === 'submit') && b.getBoundingClientRect().width > 0) return true;
+                }
+                return false;
             }""")
             if ok:
                 return frame
@@ -247,46 +257,155 @@ def find_dialog_frame(page):
             continue
     return None
 
-def guard_dialog(frame):
-    try:
-        frame.evaluate("""() => {
-            const ds = Array.from(document.querySelectorAll('div[role="dialog"]'));
-            for (const d of ds) {
-                if ((d.innerText||'').includes('Post') || d.querySelector('textarea, [contenteditable]')) {
-                    if (!d.__botGuarded) {
-                        d.__botGuarded = true;
-                        ['click','mousedown','mouseup','pointerdown','pointerup','touchstart','touchend'].forEach(ev => {
-                            d.addEventListener(ev, e => { e.stopPropagation(); }, false);
-                        });
-                    }
-                }
-            }
-        }""")
-    except Exception as e:
-        log(f"guard_dialog err: {e}")
-
-def dismiss_discard(frame):
-    if not frame: return
-    try:
-        txt = frame.evaluate("""() => {
-            const ds = Array.from(document.querySelectorAll('div[role="dialog"]'));
-            return ds.some(d => (d.innerText||'').includes('discard this review'));
-        }""")
-        if not txt: return
-    except Exception:
-        return
-    for sel in ['button:has-text("No")', 'div[role="button"]:has-text("No")', 'text="No"']:
+def js_select_stars(frame, stars=5):
+    js = """
+    (stars) => {
+      // 1. aria-label / data-rating
+      const sels = [
+        `[aria-label="${stars} stars"]`,
+        `[aria-label="${stars} star"]`,
+        `[aria-label*="${stars} star" i]`,
+        `[aria-label*="${stars} stars" i]`,
+        `[data-rating="${stars}"]`,
+        `[data-value="${stars}"]`
+      ];
+      for (const sel of sels) {
+        const els = Array.from(document.querySelectorAll(sel)).filter(e => {
+          const r = e.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        });
+        if (els.length) {
+          els[0].scrollIntoView({block: 'center'});
+          els[0].click();
+          els[0].dispatchEvent(new MouseEvent('mousedown', {bubbles:true}));
+          els[0].dispatchEvent(new MouseEvent('mouseup', {bubbles:true}));
+          return 'aria:' + sel + ' count=' + els.length;
+        }
+      }
+      // 2. role=radio
+      const radios = Array.from(document.querySelectorAll('[role="radio"]')).filter(e => {
+        const r = e.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      });
+      if (radios.length >= stars) {
+        const target = radios[stars - 1];
+        target.scrollIntoView({block: 'center'});
+        target.click();
+        return 'radio_nth:' + radios.length;
+      }
+      // 3. row of 5 sibling elements near top of modal (star icons)
+      const all = Array.from(document.querySelectorAll('button, div[role="button"], span[role="radio"], div[jsaction], span[jsaction]')).filter(e => {
+        const r = e.getBoundingClientRect();
+        return r.width >= 15 && r.width <= 60 && r.height >= 15 && r.height <= 60;
+      });
+      const rows = {};
+      for (const e of all) {
+        const r = e.getBoundingClientRect();
+        const key = Math.round(r.top / 15);
+        if (!rows[key]) rows[key] = [];
+        rows[key].push({e, r});
+      }
+      for (const key in rows) {
+        const row = rows[key];
+        if (row.length >= 5) {
+          row.sort((a,b) => a.r.left - b.r.left);
+          // ensure evenly spaced
+          const target = row[stars - 1].e;
+          target.click();
+          return 'row_nth:' + row.length;
+        }
+      }
+      return null;
+    }
+    """
+    for fr in (frame,):
         try:
-            loc = frame.locator(sel)
-            for i in range(loc.count()):
-                el = loc.nth(i)
-                if el.is_visible():
-                    el.click(force=True)
-                    log("Clicked No on discard prompt")
-                    time.sleep(1)
-                    return
-        except Exception:
-            continue
+            res = fr.evaluate(js, stars)
+            if res:
+                log(f"JS star result: {res}")
+                return res
+        except Exception as e:
+            log(f"js_select_stars err: {e}")
+    return None
+
+def js_fill_textbox(frame, text):
+    js = """
+    (text) => {
+      const sels = [
+        'textarea[placeholder*="Share details" i]',
+        'textarea[aria-label*="Share details" i]',
+        'textarea[placeholder*="review" i]',
+        'textarea[aria-label*="review" i]',
+        'textarea[jsname="YPqjbf"]',
+        'textarea',
+        'div[contenteditable="plaintext-only"]',
+        'div[contenteditable="true"]',
+        '[contenteditable="plaintext-only"]',
+        '[contenteditable="true"]',
+        '[role="textbox"]'
+      ];
+      for (const sel of sels) {
+        const els = Array.from(document.querySelectorAll(sel));
+        for (const el of els) {
+          const r = el.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) {
+            el.focus();
+            el.click();
+            if (el.tagName.toLowerCase() === 'textarea' || el.tagName.toLowerCase() === 'input') {
+              const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set
+                           || Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+              if (setter) setter.call(el, text); else el.value = text;
+            } else {
+              el.innerText = '';
+              document.execCommand('insertText', false, text);
+              if (!el.innerText || el.innerText.trim() === '') {
+                el.innerText = text;
+              }
+            }
+            el.dispatchEvent(new Event('input', {bubbles: true}));
+            el.dispatchEvent(new Event('change', {bubbles: true}));
+            return sel;
+          }
+        }
+      }
+      return null;
+    }
+    """
+    try:
+        res = frame.evaluate(js, text)
+        if res:
+            log(f"JS filled textbox via: {res}")
+            return res
+    except Exception as e:
+        log(f"js_fill err: {e}")
+    return None
+
+def js_click_post(frame):
+    js = """
+    () => {
+      const btns = Array.from(document.querySelectorAll('button, div[role="button"]'));
+      for (const b of btns) {
+        const txt = (b.innerText || '').trim().toLowerCase();
+        if (txt === 'post' || txt === 'submit' || txt === 'publish') {
+          const r = b.getBoundingClientRect();
+          if (r.width === 0 || r.height === 0) continue;
+          const disabled = b.disabled || b.getAttribute('aria-disabled') === 'true' || (b.className||'').toLowerCase().includes('disabled');
+          if (!disabled) {
+            b.click();
+            b.dispatchEvent(new MouseEvent('click', {bubbles:true}));
+            return 'clicked:' + txt;
+          } else {
+            return 'disabled:' + txt;
+          }
+        }
+      }
+      return null;
+    }
+    """
+    try:
+        return frame.evaluate(js)
+    except Exception as e:
+        return f"err:{e}"
 
 def post_review(page, url, text, stars=5):
     try:
@@ -296,7 +415,7 @@ def post_review(page, url, text, stars=5):
         dismiss_google_consent(page)
         time.sleep(2)
 
-        # 1. Click Write a review
+        # 1. Click "Write a review"
         btn_sels = [
             'button:has-text("Write a review")',
             'button:has-text("Rate and review")',
@@ -304,153 +423,102 @@ def post_review(page, url, text, stars=5):
             'button[aria-label*="review" i]',
             'div[role="button"][aria-label*="review" i]'
         ]
-        btn, used, _ = find_first_visible(page, btn_sels)
+        btn, used = find_first_visible(page, btn_sels)
         if not btn:
             return False, "review btn not found"
         btn.click(timeout=4000)
         log(f"Clicked review button via: {used}")
 
-        time.sleep(3)
+        # move mouse away so tooltip won't open
+        try: page.mouse.move(5, 5)
+        except: pass
 
-        # 2. Find dialog frame and guard propagation
-        frame = find_dialog_frame(page)
+        # 2. Wait for modal (textarea/Post) to appear
+        frame = None
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            frame = find_modal_frame(page)
+            if frame:
+                break
+            time.sleep(1)
         if not frame:
             return False, "review dialog not found"
-        guard_dialog(frame)
-        time.sleep(0.5)
 
-        # 3. Safe header click to dismiss tooltip (inside dialog, not on i-icon)
-        try:
-            dlg = frame.locator('div[role="dialog"]').first
-            box = dlg.bounding_box()
-            if box:
-                page.mouse.click(box["x"] + box["width"] / 2, box["y"] + 40)
-                log("Safe header click")
-                time.sleep(1)
-        except Exception as e:
-            log(f"header click err: {e}")
-
-        dismiss_discard(frame)
-
-        # 4. Select 5 stars inside dialog
-        star_selected = False
-        star_sels = [
-            f'div[role="dialog"] [aria-label="{stars} stars"]',
-            f'div[role="dialog"] [aria-label="{stars} star"]',
-            f'div[role="dialog"] [aria-label*="{stars} star" i]',
-            f'div[role="dialog"] [data-rating="{stars}"]',
-            f'div[role="dialog"] [data-value="{stars}"]'
-        ]
-        for sel in star_sels:
-            try:
-                loc = frame.locator(sel).first
-                if loc.count() > 0 and loc.is_visible():
-                    loc.click(force=True)
-                    log(f"Star clicked via: {sel}")
-                    star_selected = True
-                    break
-            except Exception:
-                continue
-        if not star_selected:
-            try:
-                radios = frame.locator('div[role="dialog"] [role="radio"]')
-                if radios.count() >= 5:
-                    radios.nth(4).click(force=True)
-                    log("Star clicked via role=radio nth(4)")
-                    star_selected = True
-            except Exception:
-                pass
-        if not star_selected:
-            log("WARNING: star not selected by known selectors")
-
+        log(f"Modal frame found: {frame.url[:60]}")
         time.sleep(1)
-        dismiss_discard(frame)
 
-        # 5. Fill textbox inside dialog
-        tb_sels = [
-            'div[role="dialog"] textarea[placeholder*="Share details" i]',
-            'div[role="dialog"] textarea[aria-label*="Share details" i]',
-            'div[role="dialog"] textarea',
-            'div[role="dialog"] [contenteditable="plaintext-only"]',
-            'div[role="dialog"] [contenteditable="true"]',
-            'div[role="dialog"] [role="textbox"]'
-        ]
-        tb = None
-        for sel in tb_sels:
-            try:
-                loc = frame.locator(sel).first
-                if loc.count() > 0 and loc.is_visible():
-                    tb = loc
-                    log(f"Textbox found via: {sel}")
-                    break
-            except Exception:
-                continue
-
-        if not tb:
-            return False, "textbox not found in dialog"
-
-        try:
-            tb.click(force=True)
-            time.sleep(0.4)
-            tb.fill(text)
-            log("Textbox filled via fill()")
-        except Exception:
-            try:
-                page.keyboard.type(text, delay=15)
-                log("Textbox typed via keyboard")
-            except Exception as e:
-                return False, f"textbox fill fail: {e}"
-
-        time.sleep(1)
-        dismiss_discard(frame)
-
-        # 6. Wait & click Post (enabled)
-        post = frame.locator(
-            'div[role="dialog"] button:has-text("Post"), '
-            'div[role="dialog"] button:has-text("Submit"), '
-            'div[role="dialog"] button[jsname="x8hlje"]'
-        ).first
-
-        for attempt in range(15):
-            dismiss_discard(frame)
-            try:
-                if post.count() > 0:
-                    disabled = post.get_attribute("aria-disabled")
-                    is_disabled = post.is_disabled()
-                    if not is_disabled and disabled != "true":
-                        post.click(force=True)
-                        log(f"Post clicked at attempt {attempt+1}")
-                        time.sleep(4)
-                        return True, "ok"
-            except Exception:
-                pass
-            if attempt in (3, 7, 10):
-                # retry star & text if still disabled
+        # 3. Fill textbox
+        filled = js_fill_textbox(frame, text)
+        if not filled:
+            # fallback: playwright locator in frame
+            tb, tb_sel = None, None
+            for sel in ['textarea[placeholder*="Share details" i]', 'textarea', '[contenteditable="plaintext-only"]', '[contenteditable="true"]']:
                 try:
-                    radios = frame.locator('div[role="dialog"] [role="radio"]')
-                    if radios.count() >= 5:
-                        radios.nth(4).click(force=True)
+                    loc = frame.locator(sel)
+                    for i in range(loc.count()):
+                        el = loc.nth(i)
+                        if el.is_visible():
+                            tb, tb_sel = el, sel
+                            break
+                    if tb: break
                 except Exception:
-                    pass
+                    continue
+            if not tb:
+                return False, "textbox not found"
+            try:
+                tb.click(timeout=3000, force=True)
+                tb.fill(text, timeout=3000)
+                log(f"Playwright filled textbox via: {tb_sel}")
+            except Exception:
+                try: page.keyboard.type(text, delay=10)
+                except Exception: return False, "textbox fill failed"
+        time.sleep(1)
+
+        # 4. Select 5 stars
+        star_res = js_select_stars(frame, stars)
+        if not star_res:
+            # fallback playwright locator
+            for sel in [f'[aria-label="{stars} stars"]', f'[aria-label*="{stars} star" i]', f'[data-rating="{stars}"]']:
+                try:
+                    loc = frame.locator(sel)
+                    for i in range(loc.count()):
+                        el = loc.nth(i)
+                        if el.is_visible():
+                            el.click(timeout=2000, force=True)
+                            star_res = sel
+                            log(f"Playwright star clicked: {sel}")
+                            break
+                    if star_res: break
+                except Exception:
+                    continue
+        if not star_res:
+            log("WARNING: stars not clicked")
+
+        time.sleep(1)
+
+        # 5. Wait for Post enabled & click
+        for attempt in range(15):
+            res = js_click_post(frame)
+            if res and res.startswith("clicked:"):
+                log(f"Post clicked: {res}")
+                time.sleep(4)
+                return True, "ok"
+            # retry stars on disabled
+            if res and res.startswith("disabled:") and attempt in (2, 5, 8):
+                js_select_stars(frame, stars)
+                time.sleep(1)
             time.sleep(1)
 
-        # Debug dump
+        # debug dump
         try:
             dbg = frame.evaluate("""() => {
-                const ds = Array.from(document.querySelectorAll('div[role="dialog"]'));
-                const d = ds.find(x => (x.innerText||'').includes('Post') || x.querySelector('textarea, [contenteditable]'));
-                if (!d) return 'no dialog';
-                const postBtns = Array.from(d.querySelectorAll('button')).filter(b => /post|submit/i.test(b.innerText||''));
-                return {
-                    inner: (d.innerText||'').slice(0, 200),
-                    postBtns: postBtns.map(b => ({txt:b.innerText, dis:b.disabled, aria:b.getAttribute('aria-disabled')})),
-                    textareas: d.querySelectorAll('textarea').length,
-                    radios: d.querySelectorAll('[role="radio"]').length,
-                };
+                const btns = Array.from(document.querySelectorAll('button')).filter(b => /post|submit/i.test(b.innerText||''));
+                return btns.map(b => ({txt:b.innerText, dis:b.disabled, aria:b.getAttribute('aria-disabled'), r:b.getBoundingClientRect().width}));
             }""")
-            log(f"DEBUG dialog state: {dbg}")
+            log(f"Post btn debug: {dbg}")
         except Exception:
             pass
+
         return False, "post btn not found or disabled"
 
     except Exception as e:
