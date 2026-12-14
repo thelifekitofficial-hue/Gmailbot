@@ -1,4 +1,4 @@
-"""gmaps review bot — cookie-based, memory-optimized, live progress."""
+"""gmaps review bot — cookie-based, memory-optimized, full error logging."""
 import json, sqlite3, time, random, os, sys, re, threading, traceback
 from pathlib import Path
 from datetime import datetime, timezone
@@ -80,9 +80,15 @@ def init_db():
 # ---------- Telegram API ----------
 def tg(method, **params):
     try:
-        return requests.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/{method}", json=params, timeout=30).json()
+        r = requests.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/{method}", json=params, timeout=30)
+        data = r.json()
+        if not data.get("ok"):
+            print(f"TG API ERROR [{method}]: {data}", flush=True)
+            log(f"TG API ERROR [{method}]: {data}")
+        return data
     except Exception as e:
-        print(f"tg error: {e}", flush=True)
+        print(f"TG HTTP ERROR [{method}]: {e}", flush=True)
+        log(f"TG HTTP ERROR [{method}]: {e}")
         return {}
 
 def send(chat_id, text, keyboard=None, parse_mode="Markdown"):
@@ -316,7 +322,6 @@ def _do_review(chat_id, link, category, custom_text):
 
     with sync_playwright() as p:
         update_prog(chat_id, mid, f"⏳ [1/4] Launching browser (`{label}`)...")
-        # Bundled chromium — lighter than system chrome, works with cookies
         browser = p.chromium.launch(
             headless=True,
             args=[
@@ -340,7 +345,6 @@ def _do_review(chat_id, link, category, custom_text):
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         )
         ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
-        # block heavy resources to save memory
         ctx.route("**/*", lambda route: route.abort() if route.request.resource_type in ("media", "font") else route.continue_())
 
         page = ctx.new_page()
@@ -580,23 +584,34 @@ def main():
     while True:
         try:
             r = get_updates(offset)
-            if not r.get("ok"): time.sleep(5); continue
+            if not r.get("ok"):
+                print(f"getUpdates failed: {r}", flush=True)
+                time.sleep(5); continue
             for upd in r.get("result", []):
                 offset = upd["update_id"] + 1
                 if "callback_query" in upd:
                     cb = upd["callback_query"]
+                    uid = cb["from"]["id"]
                     chat_id = cb["message"]["chat"]["id"]
-                    if cb["from"]["id"] not in AUTHORIZED_USERS: continue
-                    handle_callback(chat_id, cb["message"]["message_id"], cb["data"], cb["id"])
+                    data = cb["data"]
+                    print(f"CB from {uid} ({chat_id}): {data}", flush=True)
+                    if uid not in AUTHORIZED_USERS:
+                        answer_cb(cb["id"], "not authorized"); continue
+                    handle_callback(chat_id, cb["message"]["message_id"], data, cb["id"])
                 elif "message" in upd:
                     msg = upd["message"]
+                    uid = msg.get("from", {}).get("id")
                     chat_id = msg["chat"]["id"]
-                    if msg.get("from", {}).get("id") not in AUTHORIZED_USERS: continue
+                    text = msg.get("text", "<no text>")
+                    print(f"MSG from {uid} ({chat_id}): {text}", flush=True)
+                    if uid not in AUTHORIZED_USERS:
+                        send(chat_id, "⛔ not authorized"); continue
                     handle_message(chat_id, msg)
         except KeyboardInterrupt:
             break
         except Exception as e:
-            print(f"err: {e}", flush=True); time.sleep(3)
+            print(f"MAIN ERR: {e}", flush=True)
+            time.sleep(3)
 
 if __name__ == "__main__":
     main()
