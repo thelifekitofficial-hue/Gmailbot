@@ -1,4 +1,4 @@
-"""gmaps review bot — cookie-based, live progress, modal + tooltip force-click fix."""
+"""gmaps review bot — cookie-based, live progress, visible-element loop fix."""
 import json, sqlite3, time, random, os, sys, re, threading, traceback
 from pathlib import Path
 from datetime import datetime, timezone
@@ -154,11 +154,13 @@ def dismiss_google_consent(page):
     ]
     for sel in selectors:
         try:
-            loc = page.locator(sel).first
-            if loc.count() > 0 and loc.is_visible():
-                loc.click(timeout=2000)
-                time.sleep(1)
-                return True
+            locs = page.locator(sel)
+            for i in range(locs.count()):
+                el = locs.nth(i)
+                if el.is_visible():
+                    el.click(timeout=2000)
+                    time.sleep(1)
+                    return True
         except Exception:
             continue
     return False
@@ -216,6 +218,22 @@ def google_login(page, label):
         return False, "not logged in (redirected to sign in)"
     return False, "session check failed — cookies may be expired"
 
+def find_first_visible(page, selectors):
+    for sel in selectors:
+        try:
+            locs = page.locator(sel)
+            cnt = locs.count()
+            for idx in range(cnt):
+                el = locs.nth(idx)
+                try:
+                    if el.is_visible():
+                        return el, sel
+                except Exception:
+                    continue
+        except Exception:
+            continue
+    return None, None
+
 def post_review(page, url, text, stars=5):
     try:
         log(f"Opening review link: {url[:80]}")
@@ -225,33 +243,27 @@ def post_review(page, url, text, stars=5):
         time.sleep(2)
 
         # 1. Open review modal
-        opened = False
-        candidates = [
+        btn_sels = [
             'button:has-text("Write a review")',
             'button:has-text("Rate and review")',
             'button:has-text("Review")',
             'button[aria-label*="review" i]',
             'div[role="button"][aria-label*="review" i]'
         ]
-        for sel in candidates:
-            try:
-                loc = page.locator(sel).first
-                if loc.count() > 0 and loc.is_visible():
-                    loc.click(timeout=4000)
-                    opened = True
-                    log(f"Clicked review button via: {sel}")
-                    break
-            except Exception:
-                continue
-
-        if not opened:
+        btn, used = find_first_visible(page, btn_sels)
+        if not btn:
             return False, "review btn not found"
+        btn.click(timeout=4000)
+        log(f"Clicked review button via: {used}")
 
         time.sleep(3)
+        # Move mouse to corner so hover tooltip disappears
+        try: page.mouse.move(5, 5)
+        except: pass
+        time.sleep(1)
 
-        # 2. Fill textarea with force click (bypass tooltip overlay, no Escape!)
-        filled = False
-        textbox_selectors = [
+        # 2. Find visible textarea (loop through all, not .first)
+        textbox_sels = [
             'textarea[placeholder*="Share details" i]',
             'textarea[aria-label*="Share details" i]',
             'textarea[placeholder*="review" i]',
@@ -260,41 +272,31 @@ def post_review(page, url, text, stars=5):
             'textarea',
             'div[contenteditable="true"]'
         ]
+        box, box_sel = None, None
         deadline = time.time() + 15
         while time.time() < deadline:
-            for sel in textbox_selectors:
-                try:
-                    loc = page.locator(sel).first
-                    if loc.count() > 0 and loc.is_visible():
-                        loc.scroll_into_view_if_needed(timeout=2000)
-                        loc.click(timeout=3000, force=True)
-                        loc.fill(text, timeout=3000)
-                        filled = True
-                        log(f"Filled textbox via: {sel}")
-                        break
-                except Exception:
-                    # try JS fill as fallback
-                    try:
-                        loc = page.locator(sel).first
-                        if loc.count() > 0:
-                            loc.evaluate("(el, val) => { el.focus(); el.value = val; el.dispatchEvent(new Event('input', {bubbles:true})); }", text)
-                            filled = True
-                            log(f"JS-filled textbox via: {sel}")
-                            break
-                    except Exception:
-                        continue
-            if filled:
+            box, box_sel = find_first_visible(page, textbox_sels)
+            if box:
                 break
             time.sleep(1)
 
-        if not filled:
+        if not box:
             return False, "textbox not found"
+
+        log(f"Found textbox via: {box_sel}")
+        box.scroll_into_view_if_needed(timeout=2000)
+        box.click(timeout=3000, force=True)
+        time.sleep(0.5)
+        try:
+            box.fill(text, timeout=3000)
+        except Exception:
+            box.evaluate("(el, val) => { el.focus(); if ('value' in el) el.value = val; else el.innerText = val; el.dispatchEvent(new Event('input', {bubbles:true})); }", text)
 
         time.sleep(1)
 
         # 3. Select 5 stars inside modal
-        star_selected = False
-        star_candidates = [
+        star_sels = [
+            f'div[role="radio"][aria-label*="{stars} star" i]',
             f'div[role="radio"][aria-label*="{stars}" i]',
             f'button[aria-label*="{stars} star" i]',
             f'div[aria-label*="{stars} star" i]',
@@ -302,50 +304,51 @@ def post_review(page, url, text, stars=5):
             f'div[data-rating="{stars}"]',
             f'button[data-rating="{stars}"]'
         ]
-        for sel in star_candidates:
+        star_el, star_sel = find_first_visible(page, star_sels)
+        if star_el:
+            star_el.click(timeout=3000, force=True)
+            log(f"Selected {stars} stars via: {star_sel}")
+        else:
+            # fallback: svg inside dialog
             try:
-                loc = page.locator(sel).first
-                if loc.count() > 0 and loc.is_visible():
-                    loc.click(timeout=3000, force=True)
-                    star_selected = True
-                    log(f"Selected {stars} stars via: {sel}")
-                    break
-            except Exception:
-                continue
-
-        if not star_selected:
-            try:
-                star_icons = page.locator('div[role="dialog"] svg[aria-hidden="true"]')
-                if star_icons.count() >= 5:
-                    star_icons.nth(4).click(timeout=3000, force=True)
-                    star_selected = True
-                    log("Selected 5 stars via svg fallback")
+                svgs = page.locator('div[role="dialog"] svg')
+                for idx in range(svgs.count()):
+                    el = svgs.nth(idx)
+                    if el.is_visible():
+                        # click 5th star roughly by iterating star-like buttons
+                        pass
+                star_btns = page.locator('div[role="dialog"] [role="radio"]')
+                if star_btns.count() >= 5:
+                    star_btns.nth(4).click(timeout=3000, force=True)
+                    log("Selected 5 stars via role=radio nth(4)")
             except Exception:
                 pass
 
         time.sleep(1)
 
-        # 4. Click Post/Submit (wait until enabled)
-        post_candidates = [
+        # 4. Click Post/Submit (loop visible, wait enabled)
+        post_sels = [
             'button:has-text("Post")',
             'button:has-text("Submit")',
             'button[aria-label*="Post" i]',
             'button[jsname="x8hlje"]'
         ]
-        for sel in post_candidates:
+        for sel in post_sels:
             try:
-                loc = page.locator(sel).first
-                if loc.count() > 0:
-                    for _ in range(10):
-                        try:
-                            if loc.is_visible() and loc.is_enabled():
-                                loc.click(timeout=4000, force=True)
-                                log(f"Clicked post button via: {sel}")
-                                time.sleep(4)
-                                return True, "ok"
-                        except Exception:
-                            pass
-                        time.sleep(1)
+                locs = page.locator(sel)
+                for idx in range(locs.count()):
+                    el = locs.nth(idx)
+                    if el.is_visible():
+                        for _ in range(10):
+                            try:
+                                if el.is_enabled():
+                                    el.click(timeout=4000, force=True)
+                                    log(f"Clicked post button via: {sel}")
+                                    time.sleep(4)
+                                    return True, "ok"
+                            except Exception:
+                                pass
+                            time.sleep(1)
             except Exception:
                 continue
 
