@@ -1,4 +1,4 @@
-"""gmaps review bot — cookie-based, memory-optimized, full error logging."""
+"""gmaps review bot — cookie-based, memory-optimized, auto-delete webhook."""
 import json, sqlite3, time, random, os, sys, re, threading, traceback
 from pathlib import Path
 from datetime import datetime, timezone
@@ -580,6 +580,14 @@ def main():
     init_db()
     print(f"polling... authorized: {AUTHORIZED_USERS}", flush=True)
     log("Bot started polling.")
+    
+    # Auto-delete webhook to prevent 409 Conflict
+    print("Deleting webhook if active...", flush=True)
+    r = tg("deleteWebhook", drop_pending_updates=False)
+    print(f"deleteWebhook response: {r}", flush=True)
+    log(f"deleteWebhook: {r}")
+    time.sleep(2)
+    
     offset = None
     while True:
         try:
