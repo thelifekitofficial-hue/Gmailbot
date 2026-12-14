@@ -1,4 +1,4 @@
-"""gmaps review bot — cookie-based, memory-optimized, auto-delete webhook."""
+"""gmaps review bot — cookie-based, live progress, modal wait fix."""
 import json, sqlite3, time, random, os, sys, re, threading, traceback
 from pathlib import Path
 from datetime import datetime, timezone
@@ -224,62 +224,94 @@ def post_review(page, url, text, stars=5):
         dismiss_google_consent(page)
         time.sleep(2)
 
+        # 1. Try clicking star directly or Write a review button
         opened = False
+        candidates = [
+            'button:has-text("Write a review")',
+            'button:has-text("Rate and review")',
+            'button:has-text("Review")',
+            'button[aria-label*="review" i]',
+            'div[role="button"][aria-label*="review" i]'
+        ]
+        for sel in candidates:
+            try:
+                loc = page.locator(sel).first
+                if loc.count() > 0 and loc.is_visible():
+                    loc.click(timeout=4000)
+                    opened = True
+                    log(f"Clicked review button via: {sel}")
+                    break
+            except Exception:
+                continue
+
+        if not opened:
+            return False, "review btn not found"
+
+        # Wait for dialog/modal to render & textarea to appear (up to 15s)
+        log("Waiting for review textbox to become visible...")
+        time.sleep(2)
+        
+        filled = False
+        textbox_selectors = [
+            'textarea[jsname="YPqjbf"]',
+            'textarea[aria-label*="review" i]',
+            'textarea[placeholder*="review" i]',
+            'textarea',
+            'div[contenteditable="true"]'
+        ]
+        
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            for sel in textbox_selectors:
+                try:
+                    loc = page.locator(sel).first
+                    if loc.count() > 0 and loc.is_visible():
+                        loc.click(timeout=3000)
+                        loc.fill(text)
+                        filled = True
+                        log(f"Filled textbox via: {sel}")
+                        break
+                except Exception:
+                    continue
+            if filled:
+                break
+            time.sleep(1)
+
+        if not filled:
+            return False, "textbox not found"
+
+        # Ensure 5 stars are selected inside modal if star buttons exist
         for i in range(stars, 0, -1):
             try:
                 star_sel = f'button[aria-label*="{i} star" i], div[role="radio"][aria-label*="{i} star" i]'
                 loc = page.locator(star_sel).first
-                if loc.count() > 0:
-                    loc.click(timeout=3000)
-                    opened = True
-                    time.sleep(2)
+                if loc.count() > 0 and loc.is_visible():
+                    loc.click(timeout=2000)
+                    log(f"Selected {i} stars")
                     break
-            except Exception: pass
+            except Exception:
+                pass
 
-        if not opened:
-            candidates = [
-                'button:has-text("Write a review")',
-                'button:has-text("Rate and review")',
-                'button:has-text("रिव्यू लिखें")',
-                'button:has-text("Review")',
-                'button[aria-label*="review" i]',
-                'div[role="button"][aria-label*="review" i]'
-            ]
-            for sel in candidates:
-                try:
-                    loc = page.locator(sel).first
-                    if loc.count() > 0:
-                        loc.click(timeout=4000)
-                        opened = True
-                        break
-                except Exception: continue
-
-        if not opened: return False, "review btn not found"
-        time.sleep(2)
-
-        filled = False
-        for sel in ['textarea[aria-label*="review" i]', 'textarea', 'div[contenteditable="true"]']:
-            try:
-                loc = page.locator(sel).first
-                if loc.count() > 0:
-                    loc.click(timeout=3000)
-                    loc.fill(text)
-                    filled = True
-                    break
-            except Exception: continue
-
-        if not filled: return False, "textbox not found"
         time.sleep(1)
 
-        for sel in ['button:has-text("Post")', 'button:has-text("Submit")',
-                    'button:has-text("पोस्ट")', 'button[aria-label*="Post" i]']:
+        # Click Post / Submit
+        post_candidates = [
+            'button:has-text("Post")',
+            'button:has-text("Submit")',
+            'button[aria-label*="Post" i]',
+            'button[jsname="x8hlje"]',
+            'div[role="button"]:has-text("Post")'
+        ]
+        for sel in post_candidates:
             try:
                 loc = page.locator(sel).first
-                if loc.count() > 0:
+                if loc.count() > 0 and loc.is_visible():
                     loc.click(timeout=4000)
+                    log(f"Clicked post button via: {sel}")
                     time.sleep(4)
                     return True, "ok"
-            except Exception: continue
+            except Exception:
+                continue
 
         return False, "post btn not found"
     except Exception as e:
@@ -327,15 +359,13 @@ def _do_review(chat_id, link, category, custom_text):
             args=[
                 "--no-sandbox",
                 "--disable-dev-shm-usage",
-                "--disable-gpu",
-                "--disable-software-rasterizer",
                 "--disable-extensions",
                 "--disable-background-networking",
                 "--disable-sync",
                 "--mute-audio",
                 "--no-first-run",
                 "--disable-blink-features=AutomationControlled",
-                "--disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints",
+                "--disable-features=Translate,BackForwardCache,MediaRouter",
                 "--js-flags=--max-old-space-size=256",
             ]
         )
@@ -345,7 +375,6 @@ def _do_review(chat_id, link, category, custom_text):
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         )
         ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
-        ctx.route("**/*", lambda route: route.abort() if route.request.resource_type in ("media", "font") else route.continue_())
 
         page = ctx.new_page()
         page.set_default_timeout(20000)
@@ -581,7 +610,6 @@ def main():
     print(f"polling... authorized: {AUTHORIZED_USERS}", flush=True)
     log("Bot started polling.")
     
-    # Auto-delete webhook to prevent 409 Conflict
     print("Deleting webhook if active...", flush=True)
     r = tg("deleteWebhook", drop_pending_updates=False)
     print(f"deleteWebhook response: {r}", flush=True)
