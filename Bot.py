@@ -1,4 +1,4 @@
-"""gmaps review bot — advanced with live progress & logging."""
+"""gmaps review bot — cookie-based, memory-optimized, live progress."""
 import json, sqlite3, time, random, os, sys, re, threading, traceback
 from pathlib import Path
 from datetime import datetime, timezone
@@ -16,17 +16,17 @@ Path("data").mkdir(exist_ok=True)
 LOG_FILE = Path("data/bot.log")
 # ============================================================
 
-# Setup logging
 logging.basicConfig(
     filename=LOG_FILE,
     level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s',
+    format='%(asctime)s - %(message)s',
     datefmt='%H:%M:%S'
 )
 
 def log(msg):
-    print(msg)
-    logging.info(msg)
+    print(msg, flush=True)
+    try: logging.info(msg)
+    except Exception: pass
 
 # ---------- review pools ----------
 REVIEWS = {
@@ -82,7 +82,7 @@ def tg(method, **params):
     try:
         return requests.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/{method}", json=params, timeout=30).json()
     except Exception as e:
-        print(f"tg error: {e}")
+        print(f"tg error: {e}", flush=True)
         return {}
 
 def send(chat_id, text, keyboard=None, parse_mode="Markdown"):
@@ -126,54 +126,98 @@ def parse_cookies(content):
             if len(parts) >= 7:
                 cookies.append({
                     "domain": parts[0], "path": parts[2], "secure": parts[3].upper() == "TRUE",
-                    "expires": float(parts[4]), "name": parts[5], "value": parts[6],
+                    "expires": float(parts[4]) if parts[4].replace('.','',1).isdigit() else 0,
+                    "name": parts[5], "value": parts[6],
                     "httpOnly": False, "sameSite": "Lax"
                 })
     return cookies
 
 # ---------- state ----------
-USER_STATE = {} 
+USER_STATE = {}
 
 # ---------- Playwright Helpers ----------
 def dismiss_google_consent(page):
+    try: page.wait_for_timeout(500)
+    except: pass
     selectors = [
-        'button:has-text("Accept all")', 'button:has-text("I agree")', 'button:has-text("Accept")',
-        'button:has-text("Alles accepteren")', 'div[role="button"]:has-text("Accept all")'
+        'button:has-text("Accept all")',
+        'button:has-text("I agree")',
+        'button:has-text("Accept")',
+        'button:has-text("Alles accepteren")',
+        'div[role="button"]:has-text("Accept all")'
     ]
     for sel in selectors:
         try:
-            for frame in [page] + page.frames:
-                loc = frame.locator(sel).first
-                if loc.count() > 0:
-                    loc.click(timeout=2000)
-                    time.sleep(2)
-                    return True
-        except Exception: continue
+            loc = page.locator(sel).first
+            if loc.count() > 0 and loc.is_visible():
+                loc.click(timeout=2000)
+                time.sleep(1)
+                return True
+        except Exception:
+            continue
     return False
+
+def load_cookies(ctx, cookies):
+    clean = []
+    for c in cookies:
+        try:
+            ss = c.get("sameSite", "Lax")
+            if ss not in ("Strict", "Lax", "None"):
+                ss = "Lax"
+            nc = {
+                "name": str(c["name"]),
+                "value": str(c["value"]),
+                "domain": str(c.get("domain", ".google.com")),
+                "path": str(c.get("path", "/")),
+                "secure": bool(c.get("secure", False)),
+                "httpOnly": bool(c.get("httpOnly", False)),
+                "sameSite": ss
+            }
+            exp = c.get("expires")
+            if exp and exp > 0:
+                nc["expires"] = float(exp)
+            clean.append(nc)
+        except Exception:
+            continue
+    try:
+        ctx.add_cookies(clean)
+    except Exception:
+        for nc in clean:
+            try: ctx.add_cookies([nc])
+            except: pass
 
 def google_login(page, label):
     sf = SESSION_DIR / f"{label}.json"
-    if sf.exists():
-        try: page.context.add_cookies(json.loads(sf.read_text()))
-        except Exception as e: log(f"cookie load err: {e}")
-    
-    log("Navigating to maps.google.com to check session...")
-    page.goto("https://maps.google.com", wait_until="domcontentloaded")
-    time.sleep(3)
+    if not sf.exists():
+        return False, "No cookie file found"
+    try:
+        cookies = json.loads(sf.read_text())
+        load_cookies(page.context, cookies)
+    except Exception as e:
+        return False, f"cookie load error: {e}"
+
+    log("Checking Google session on www.google.com...")
+    page.goto("https://www.google.com/", wait_until="domcontentloaded", timeout=20000)
+    time.sleep(2)
     dismiss_google_consent(page)
-    
-    if page.locator('a[aria-label*="Google Account"]').count() > 0:
+
+    if (page.locator('a[aria-label*="Google Account"]').count() > 0 or
+        page.locator('a[aria-label*="Google account"]').count() > 0 or
+        page.locator('img[alt*="Profile"]').count() > 0 or
+        page.locator('a[href*="SignOutOptions"]').count() > 0):
         return True, "session ok"
-    return False, "Cookies expired or invalid. Please re-export."
+    if "accounts.google.com" in page.url:
+        return False, "not logged in (redirected to sign in)"
+    return False, "session check failed — cookies may be expired"
 
 def post_review(page, url, text, stars=5):
     try:
-        log(f"Navigating to review link: {url}")
+        log(f"Opening review link: {url[:80]}")
         page.goto(url, wait_until="domcontentloaded", timeout=30000)
         time.sleep(3)
         dismiss_google_consent(page)
         time.sleep(2)
-        
+
         opened = False
         for i in range(stars, 0, -1):
             try:
@@ -185,12 +229,15 @@ def post_review(page, url, text, stars=5):
                     time.sleep(2)
                     break
             except Exception: pass
-        
+
         if not opened:
             candidates = [
-                'button:has-text("Write a review")', 'button:has-text("Rate and review")',
-                'button:has-text("रिव्यू लिखें")', 'button:has-text("Review")',
-                'button[aria-label*="review" i]', 'div[role="button"][aria-label*="review" i]'
+                'button:has-text("Write a review")',
+                'button:has-text("Rate and review")',
+                'button:has-text("रिव्यू लिखें")',
+                'button:has-text("Review")',
+                'button[aria-label*="review" i]',
+                'div[role="button"][aria-label*="review" i]'
             ]
             for sel in candidates:
                 try:
@@ -200,7 +247,7 @@ def post_review(page, url, text, stars=5):
                         opened = True
                         break
                 except Exception: continue
-                
+
         if not opened: return False, "review btn not found"
         time.sleep(2)
 
@@ -214,11 +261,12 @@ def post_review(page, url, text, stars=5):
                     filled = True
                     break
             except Exception: continue
-            
+
         if not filled: return False, "textbox not found"
         time.sleep(1)
 
-        for sel in ['button:has-text("Post")', 'button:has-text("Submit")', 'button:has-text("पोस्ट")', 'button[aria-label*="Post" i]']:
+        for sel in ['button:has-text("Post")', 'button:has-text("Submit")',
+                    'button:has-text("पोस्ट")', 'button[aria-label*="Post" i]']:
             try:
                 loc = page.locator(sel).first
                 if loc.count() > 0:
@@ -226,7 +274,7 @@ def post_review(page, url, text, stars=5):
                     time.sleep(4)
                     return True, "ok"
             except Exception: continue
-            
+
         return False, "post btn not found"
     except Exception as e:
         return False, f"exc: {e}"
@@ -240,18 +288,17 @@ def get_next_account():
 
 # ---------- Worker ----------
 def update_prog(chat_id, mid, text):
-    if mid:
-        edit(chat_id, mid, text)
-    log(text.replace("*","").replace("⏳","").strip())
+    if mid: edit(chat_id, mid, text)
+    log(text.replace("*","").replace("⏳","").replace("✅","").replace("❌","").strip())
 
 def do_review_async(chat_id, link, category, custom_text=None):
     def wrapper():
         try:
             _do_review(chat_id, link, category, custom_text)
-        except Exception as e:
+        except Exception:
             err = traceback.format_exc()
-            log(f"Worker crash: {err}")
-            send(chat_id, f"❌ *Bot crashed!*\n\n```\n{err[-1000:]}\n```")
+            log(f"WORKER CRASH:\n{err}")
+            send(chat_id, f"❌ *Bot crashed!*\n\n```\n{err[-800:]}\n```")
     threading.Thread(target=wrapper, daemon=True).start()
 
 def _do_review(chat_id, link, category, custom_text):
@@ -260,30 +307,50 @@ def _do_review(chat_id, link, category, custom_text):
         send(chat_id, "❌ No active Gmail accounts available. Please add one first via /start menu.")
         return
     label = acc[0]
-    
-    if category == "custom": text = custom_text
-    else: text = random.choice(REVIEWS.get(category, REVIEWS["restaurant"]))
+
+    text = custom_text if category == "custom" else random.choice(REVIEWS.get(category, REVIEWS["restaurant"]))
 
     msg = send(chat_id, f"⏳ Initializing for `{label}`...")
     mid = msg.get("result", {}).get("message_id") if msg else None
-    
     screenshot_path = f"data/shot_{chat_id}_{int(time.time())}.png"
-    
+
     with sync_playwright() as p:
-        update_prog(chat_id, mid, f"⏳ [1/4] Launching Chrome (`{label}`)...")
+        update_prog(chat_id, mid, f"⏳ [1/4] Launching browser (`{label}`)...")
+        # Bundled chromium — lighter than system chrome, works with cookies
         browser = p.chromium.launch(
-            channel="chrome", headless=True, ignore_default_args=["--enable-automation"],
-            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"]
+            headless=True,
+            args=[
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+                "--disable-software-rasterizer",
+                "--disable-extensions",
+                "--disable-background-networking",
+                "--disable-sync",
+                "--mute-audio",
+                "--no-first-run",
+                "--disable-blink-features=AutomationControlled",
+                "--disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints",
+                "--js-flags=--max-old-space-size=256",
+            ]
         )
-        ctx = browser.new_context(viewport={"width": 1280, "height": 800}, locale="en-US")
+        ctx = browser.new_context(
+            viewport={"width": 1280, "height": 800},
+            locale="en-US",
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        )
         ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
+        # block heavy resources to save memory
+        ctx.route("**/*", lambda route: route.abort() if route.request.resource_type in ("media", "font") else route.continue_())
+
         page = ctx.new_page()
-        
+        page.set_default_timeout(20000)
+
         try:
-            update_prog(chat_id, mid, f"⏳ [2/4] Checking cookies for `{label}`...")
+            update_prog(chat_id, mid, f"⏳ [2/4] Loading cookies & checking login (`{label}`)...")
             ok_login, login_msg = google_login(page, label)
             if not ok_login:
-                log(f"Login failed for {label}: {login_msg}")
+                log(f"Login failed {label}: {login_msg}")
                 send(chat_id, f"❌ Login failed for `{label}`: {login_msg}")
                 con = db(); con.execute("UPDATE accounts SET status='paused' WHERE label=?", (label,)); con.commit(); con.close()
                 update_prog(chat_id, mid, f"❌ Session expired for `{label}`. Account paused.")
@@ -291,37 +358,41 @@ def _do_review(chat_id, link, category, custom_text):
                 send_photo(chat_id, screenshot_path, caption=f"📸 Login failed screenshot for `{label}`")
                 return
 
-            update_prog(chat_id, mid, f"⏳ [3/4] Navigating & posting review...")
+            update_prog(chat_id, mid, f"⏳ [3/4] Opening link & posting review...")
             ok_post, post_msg = post_review(page, link, text, stars=5)
-            
+
             con = db()
             now = datetime.now(timezone.utc).isoformat()
             con.execute("UPDATE accounts SET last_used=? WHERE label=?", (now, label))
             con.commit(); con.close()
-            
+
             page.screenshot(path=screenshot_path)
-            
+
             if ok_post:
-                log(f"Success: {label} -> {link}")
+                log(f"SUCCESS {label} -> {link}")
                 update_prog(chat_id, mid, f"✅ Review posted successfully!\nAccount: `{label}`\nRating: ⭐⭐⭐⭐⭐\nCategory: {category.title()}")
                 send_photo(chat_id, screenshot_path, caption=f"📸 Screenshot for `{label}`")
             else:
-                log(f"Failed: {label} -> {post_msg}")
+                log(f"FAIL {label}: {post_msg}")
                 update_prog(chat_id, mid, f"❌ Failed to post on `{label}`.\nReason: {post_msg}")
                 send_photo(chat_id, screenshot_path, caption=f"📸 Debug screenshot for `{label}`")
-                
+
         except Exception as e:
             err = traceback.format_exc()
-            log(f"Exception in worker: {err}")
+            log(f"Exception: {err}")
             update_prog(chat_id, mid, f"❌ Error: {e}")
-            try: 
+            try:
                 page.screenshot(path=screenshot_path)
                 send_photo(chat_id, screenshot_path, "📸 Error screenshot")
             except: pass
         finally:
-            ctx.close(); browser.close()
+            try: ctx.close()
+            except: pass
+            try: browser.close()
+            except: pass
             if os.path.exists(screenshot_path):
-                os.remove(screenshot_path)
+                try: os.remove(screenshot_path)
+                except: pass
 
 # ---------- Screens ----------
 def kb_menu():
@@ -336,14 +407,11 @@ def screen_menu():
 def screen_logs():
     if not LOG_FILE.exists():
         return "*📋 Logs*\n\nNo logs recorded yet.", [[{"text": "◀️ Back", "callback_data": "nav:menu"}]]
-    
     with open(LOG_FILE, "r", encoding="utf-8") as f:
         lines = f.readlines()
-    
-    last = lines[-20:]
-    text = "*📋 Last 20 Logs*\n\n```\n" + "".join(last) + "```"
-    if len(text) > 4000:
-        text = text[-4000:]
+    last = lines[-25:]
+    text = "*📋 Last Logs*\n\n```\n" + "".join(last) + "```"
+    if len(text) > 4000: text = text[-4000:]
     return text, [[{"text": "🔄 Refresh", "callback_data": "nav:logs"}], [{"text": "◀️ Back", "callback_data": "nav:menu"}]]
 
 def screen_accounts():
@@ -381,8 +449,7 @@ def screen_account_detail(label):
 def handle_message(chat_id, msg):
     text = msg.get("text", "").strip()
     doc = msg.get("document")
-    
-    # Global command to clear state and show menu
+
     if text.startswith("/start") or text.lower() in ["/cancel", "cancel"]:
         if chat_id in USER_STATE: del USER_STATE[chat_id]
         t, k = screen_menu()
@@ -395,13 +462,12 @@ def handle_message(chat_id, msg):
             if not text: return
             label = text.lower().replace(" ", "_")
             USER_STATE[chat_id].update({"mode": "add_acc_cookie", "label": label})
-            send(chat_id, f"Label set to `{label}`.\n\nSend the `cookies.txt` file now.\nOR tap Cancel below.", 
+            send(chat_id, f"Label set to `{label}`.\n\nSend the `cookies.txt` file now.\nOR tap Cancel below.",
                  [[{"text": "✖ Cancel", "callback_data": "nav:menu"}]])
-        
+
         elif mode == "add_acc_cookie":
             label = USER_STATE[chat_id]["label"]
             sf = SESSION_DIR / f"{label}.json"
-            
             content = None
             if doc:
                 try:
@@ -414,27 +480,25 @@ def handle_message(chat_id, msg):
                     return
             elif text:
                 content = text
-                
             if not content:
                 send(chat_id, "❌ Please send the file or paste the text.")
                 return
-
             try:
                 cookies = parse_cookies(content)
                 if not cookies:
-                    send(chat_id, "❌ No valid cookies found. Please send the actual `.txt` or `.json` file.", 
+                    send(chat_id, "❌ No valid cookies found. Please send the actual `.txt` or `.json` file.",
                          [[{"text": "✖ Cancel", "callback_data": "nav:menu"}]])
                     return
-                
                 sf.write_text(json.dumps(cookies))
                 con = db()
-                con.execute("INSERT OR REPLACE INTO accounts (label, email, password, status) VALUES (?,?,?,?)", (label, "cookie_auth", "", "active"))
+                con.execute("INSERT OR REPLACE INTO accounts (label, email, password, status) VALUES (?,?,?,?)",
+                            (label, "cookie_auth", "", "active"))
                 con.commit(); con.close()
                 del USER_STATE[chat_id]
                 send(chat_id, f"✅ Cookies saved for `{label}`! Send a Maps link to test.")
-                log(f"Added account {label} via cookies.")
+                log(f"Added account {label} via cookies ({len(cookies)} cookies).")
             except Exception as e:
-                send(chat_id, f"❌ Failed to parse cookies: {e}", 
+                send(chat_id, f"❌ Failed to parse cookies: {e}",
                      [[{"text": "✖ Cancel", "callback_data": "nav:menu"}]])
         return
 
@@ -459,16 +523,17 @@ def handle_message(chat_id, msg):
 
 def handle_callback(chat_id, mid, data, cb_id):
     answer_cb(cb_id)
-    
+
     if data == "nav:menu":
         if chat_id in USER_STATE: del USER_STATE[chat_id]
         t, k = screen_menu(); edit(chat_id, mid, t, k)
-    elif data == "nav:logs": 
+    elif data == "nav:logs":
         t, k = screen_logs(); edit(chat_id, mid, t, k)
     elif data == "acc:list": t, k = screen_accounts(); edit(chat_id, mid, t, k)
     elif data == "acc:add":
         USER_STATE[chat_id] = {"mode": "add_acc_label"}
-        edit(chat_id, mid, "*➕ Add Account*\n\nSend a label for this account (e.g., `gmail1`):", [[{"text": "✖ Cancel", "callback_data": "nav:menu"}]])
+        edit(chat_id, mid, "*➕ Add Account*\n\nSend a label for this account (e.g., `gmail1`):",
+             [[{"text": "✖ Cancel", "callback_data": "nav:menu"}]])
     elif data.startswith("acc:view:"): t, k = screen_account_detail(data.split(":")[2]); edit(chat_id, mid, t, k)
     elif data.startswith("acc:toggle:"):
         label = data.split(":")[2]
@@ -487,14 +552,15 @@ def handle_callback(chat_id, mid, data, cb_id):
     elif data.startswith("cat:"):
         cat = data.split(":")[1]
         if chat_id not in USER_STATE or "link" not in USER_STATE[chat_id]:
-            edit(chat_id, mid, "❌ Link expired or not found. Please send the link again.", [[{"text": "◀️ Back", "callback_data": "nav:menu"}]])
+            edit(chat_id, mid, "❌ Link expired or not found. Please send the link again.",
+                 [[{"text": "◀️ Back", "callback_data": "nav:menu"}]])
             return
         link = USER_STATE[chat_id]["link"]
         del USER_STATE[chat_id]
-        
         if cat == "custom":
             USER_STATE[chat_id] = {"mode": "await_custom", "link": link}
-            edit(chat_id, mid, "✍️ *Custom Review*\nSend the exact text you want to post:", [[{"text": "✖ Cancel", "callback_data": "nav:menu"}]])
+            edit(chat_id, mid, "✍️ *Custom Review*\nSend the exact text you want to post:",
+                 [[{"text": "✖ Cancel", "callback_data": "nav:menu"}]])
         else:
             edit(chat_id, mid, f"⏳ Starting {cat} review...")
             do_review_async(chat_id, link, cat)
@@ -508,7 +574,7 @@ def main():
     if TELEGRAM_TOKEN == "YOUR_BOT_TOKEN_HERE":
         print("edit TELEGRAM_TOKEN first"); sys.exit(1)
     init_db()
-    print(f"polling... authorized: {AUTHORIZED_USERS}")
+    print(f"polling... authorized: {AUTHORIZED_USERS}", flush=True)
     log("Bot started polling.")
     offset = None
     while True:
@@ -530,7 +596,7 @@ def main():
         except KeyboardInterrupt:
             break
         except Exception as e:
-            print(f"err: {e}"); time.sleep(3)
+            print(f"err: {e}", flush=True); time.sleep(3)
 
 if __name__ == "__main__":
     main()
