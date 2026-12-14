@@ -1,4 +1,4 @@
-"""gmaps review bot — iframe-aware, cookie-based, live progress."""
+"""gmaps review bot — iframe-aware, star selection fix, discard prompt handling."""
 import json, sqlite3, time, random, os, sys, re, threading, traceback
 from pathlib import Path
 from datetime import datetime, timezone
@@ -241,6 +241,52 @@ def find_first_visible(page, selectors):
             return el, sel
     return None, None
 
+def handle_discard_prompt(page):
+    for frame in page.frames:
+        try:
+            no_btn = frame.locator('button:has-text("No"), div[role="button"]:has-text("No")').first
+            if no_btn.count() > 0 and no_btn.is_visible():
+                no_btn.click(timeout=2000)
+                log("Clicked No on discard prompt")
+                time.sleep(1)
+                return True
+        except Exception:
+            continue
+    return False
+
+def select_stars(page, stars=5):
+    for frame in page.frames:
+        sels = [
+            f'[aria-label="{stars} stars"]',
+            f'[aria-label*="{stars} star" i]',
+            f'div[role="radio"][aria-label*="{stars}" i]',
+            f'button[aria-label*="{stars}" i]',
+            f'[data-rating="{stars}"]',
+            f'[data-value="{stars}"]'
+        ]
+        for sel in sels:
+            try:
+                locs = frame.locator(sel)
+                for idx in range(locs.count()):
+                    el = locs.nth(idx)
+                    if el.is_visible():
+                        try: el.click(timeout=2500, force=True)
+                        except Exception: el.evaluate("e => e.click()")
+                        log(f"Clicked star via {sel}")
+                        return True
+            except Exception:
+                continue
+        try:
+            radios = frame.locator('div[role="dialog"] [role="radio"], [role="radio"]')
+            cnt = radios.count()
+            if cnt >= 5:
+                radios.nth(4).click(timeout=2500, force=True)
+                log("Clicked 5th radio star")
+                return True
+        except Exception:
+            pass
+    return False
+
 def post_review(page, url, text, stars=5):
     try:
         log(f"Opening review link: {url[:80]}")
@@ -265,7 +311,7 @@ def post_review(page, url, text, stars=5):
 
         time.sleep(3)
 
-        # 2. Find textbox across all frames
+        # 2. Fill textbox across frames
         textbox_sels = [
             'textarea[placeholder*="Share details" i]',
             'textarea[aria-label*="Share details" i]',
@@ -277,8 +323,7 @@ def post_review(page, url, text, stars=5):
             'div[contenteditable="true"]',
             '[contenteditable="plaintext-only"]',
             '[contenteditable="true"]',
-            '[role="textbox"]',
-            'input[type="text"]'
+            '[role="textbox"]'
         ]
         box_el, box_sel = None, None
         deadline = time.time() + 15
@@ -289,25 +334,7 @@ def post_review(page, url, text, stars=5):
             time.sleep(1)
 
         if not box_el:
-            dump = []
-            for idx, frame in enumerate(page.frames):
-                try:
-                    found = frame.evaluate("""() => {
-                        const res = [];
-                        document.querySelectorAll('textarea, input, [contenteditable], [role="textbox"]').forEach(el => {
-                            const r = el.getBoundingClientRect();
-                            if (r.width > 0 && r.height > 0) {
-                                res.push({tag: el.tagName, ce: el.getAttribute('contenteditable'), role: el.getAttribute('role'), ph: el.getAttribute('placeholder'), aria: el.getAttribute('aria-label')});
-                            }
-                        });
-                        return res;
-                    }""")
-                    if found:
-                        dump.append(f"frame{idx}: {found}")
-                except Exception:
-                    pass
-            log(f"DEBUG inputs found: {dump}")
-            return False, f"textbox not found (frames={len(page.frames)}, debug={str(dump)[:200]})"
+            return False, "textbox not found"
 
         log(f"Found textbox via: {box_sel}")
         box_el.scroll_into_view_if_needed(timeout=2000)
@@ -318,38 +345,20 @@ def post_review(page, url, text, stars=5):
             box_el.fill(text, timeout=3000)
         except Exception:
             try:
-                box_el.evaluate("(el, val) => { el.focus(); if ('value' in el) el.value = val; else el.innerText = val; el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); }", text)
+                box_el.evaluate("(el, val) => { el.focus(); if ('value' in el) el.value = val; else el.innerText = val; el.dispatchEvent(new Event('input', {bubbles:true})); }", text)
             except Exception:
                 page.keyboard.type(text, delay=10)
 
         time.sleep(1)
 
-        # 3. Select 5 stars across frames
-        star_sels = [
-            f'[aria-label*="{stars} star" i]',
-            f'div[role="radio"][aria-label*="{stars}" i]',
-            f'[data-rating="{stars}"]',
-            f'[data-value="{stars}"]'
-        ]
-        star_el, star_sel = find_first_visible(page, star_sels)
-        if star_el:
-            try: star_el.click(timeout=3000, force=True)
-            except Exception: star_el.evaluate("el => el.click()")
-            log(f"Selected {stars} stars via: {star_sel}")
-        else:
-            for frame in page.frames:
-                try:
-                    radios = frame.locator('div[role="radio"]')
-                    if radios.count() >= 5:
-                        radios.nth(4).click(timeout=3000, force=True)
-                        log("Selected 5 stars via nth(4)")
-                        break
-                except Exception:
-                    continue
+        # 3. Select stars AFTER text (so Post gets enabled)
+        if not select_stars(page, stars):
+            log("WARNING: stars not clicked via known selectors")
 
         time.sleep(1)
+        handle_discard_prompt(page)
 
-        # 4. Click Post/Submit across frames
+        # 4. Click Post/Submit across frames (wait enabled)
         post_sels = [
             'button:has-text("Post")',
             'button:has-text("Submit")',
@@ -364,10 +373,12 @@ def post_review(page, url, text, stars=5):
                         el = locs.nth(idx)
                         if not el.is_visible():
                             continue
-                        for _ in range(10):
+                        for _ in range(12):
+                            handle_discard_prompt(page)
                             try:
                                 disabled = el.get_attribute("aria-disabled")
-                                if el.is_enabled() and disabled != "true":
+                                disabled_attr = el.get_attribute("disabled")
+                                if el.is_enabled() and disabled != "true" and disabled_attr is None:
                                     el.click(timeout=4000, force=True)
                                     log(f"Clicked post button via: {sel}")
                                     time.sleep(4)
